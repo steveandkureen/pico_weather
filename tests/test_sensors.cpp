@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "test_util.h"
+#include "wx/as5600.h"
 #include "wx/bme280.h"
 #include "wx/health.h"
 #include "wx/wind.h"
@@ -263,6 +264,67 @@ void test_bme280_finds_alternate_address() {
   CHECK_EQ(s.addr(), 0x77);
 }
 
+// AS5600 on I2C: STATUS at 0x0B, RAW ANGLE at 0x0C-0x0D, read as one 3-byte block.
+class FakeAs5600 : public wx::I2cBus {
+ public:
+  uint8_t status = wx::As5600::kStatusMd;
+  uint16_t raw = 0;
+  bool present = true;
+  int reads = 0, recovers = 0;
+  bool write(uint8_t, const uint8_t*, size_t) override { return present; }
+  bool read_reg(uint8_t addr, uint8_t reg, uint8_t* d, size_t n) override {
+    ++reads;
+    if (!present || addr != 0x36 || reg != 0x0B || n != 3) return false;
+    d[0] = status;
+    d[1] = static_cast<uint8_t>(0xF0 | (raw >> 8));  // high nibble is unused: must be masked
+    d[2] = static_cast<uint8_t>(raw);
+    return true;
+  }
+  void recover() override { ++recovers; }
+};
+
+void test_as5600_reads_angle() {
+  FakeAs5600 bus;
+  wx::As5600 v(bus);
+  bus.raw = 1024;
+  CHECK_NEAR(v.sample(), 90.0, 0.01);
+  CHECK(v.problem() == wx::As5600::Problem::kNone);
+  bus.raw = 4095;
+  CHECK_NEAR(v.sample(), 359.91, 0.01);
+  bus.status = wx::As5600::kStatusMd | wx::As5600::kStatusMh;  // very close: still good
+  bus.raw = 2048;
+  CHECK_NEAR(v.sample(), 180.0, 0.01);
+  CHECK(v.too_strong());
+}
+
+void test_as5600_rejects_bad_magnet() {
+  FakeAs5600 bus;
+  wx::As5600 v(bus);
+  bus.raw = 500;
+  bus.status = 0;  // no magnet
+  CHECK(v.sample() < 0);
+  CHECK(v.problem() == wx::As5600::Problem::kNoMagnet);
+  bus.status = wx::As5600::kStatusMd | wx::As5600::kStatusMl;  // too far
+  CHECK(v.sample() < 0);
+  CHECK(v.problem() == wx::As5600::Problem::kTooWeak);
+  bus.status = wx::As5600::kStatusMd;
+  CHECK(v.sample() > 0);
+}
+
+void test_as5600_missing_recovers_sparingly() {
+  FakeAs5600 bus;
+  wx::As5600 v(bus);
+  bus.present = false;
+  for (int i = 0; i < 100; ++i) CHECK(v.sample() < 0);
+  CHECK(v.problem() == wx::As5600::Problem::kNoAnswer);
+  CHECK_EQ(v.errors(), 100u);
+  // Fails 3, 33, 63, 93 → four recoveries, not one per second.
+  CHECK_EQ(bus.recovers, 4);
+  bus.present = true;
+  bus.raw = 1024;
+  CHECK_NEAR(v.sample(), 90.0, 0.01);
+}
+
 }  // namespace
 
 void run_sensor_tests() {
@@ -277,4 +339,7 @@ void run_sensor_tests() {
   test_wind_gust_and_average();
   test_wind_direction_vector_average();
   test_wind_conversions();
+  test_as5600_reads_angle();
+  test_as5600_rejects_bad_magnet();
+  test_as5600_missing_recovers_sparingly();
 }

@@ -25,12 +25,21 @@ constexpr unsigned kI2cScl = 5;        // GP5
 constexpr uint32_t kI2cHz = 50000;     // slow on purpose: sensor wires run out to the shield
 constexpr uint8_t kBme280Addr = 0x76;  // 0x77 if the module's SDO jumper is high
 
+// --- Wind vane: AS5600 on its own I2C bus ------------------------------------
+// Read over I2C (angle + magnet status) because its analog OUT never reached
+// GP26 on this build. I2C wants short wires: keep the vane within ~1 m.
+constexpr unsigned kVaneI2c = 1;        // i2c1
+constexpr unsigned kVaneI2cSda = 6;     // GP6, physical pin 9
+constexpr unsigned kVaneI2cScl = 7;     // GP7, physical pin 10
+constexpr uint32_t kVaneI2cHz = 50000;  // slow, like the BME280 bus
+constexpr uint8_t kAs5600Addr = 0x36;
+
 // --- Pulse sensors (Hall switches, open-drain, external 10k pull-up to 3V3) -
 constexpr unsigned kAnemometerPin = 14;  // GP14, falling edge per magnet pass
 constexpr unsigned kRainGaugePin = 15;   // GP15, falling edge per bucket tip
 
 // --- Analog --------------------------------------------------------------
-constexpr unsigned kWindVanePin = 26;    // GP26 / ADC0 <- AS5600 OUT (0..3V3 = 0..360°)
+// GP26 / ADC0 (physical 31): free. The AS5600 OUT wire may still be on it; unused.
 constexpr unsigned kBatteryPin = 27;     // GP27 / ADC1 <- battery via 100k/100k divider
 constexpr unsigned kSolarPin = 28;       // GP28 / ADC2 <- panel via 220k/47k divider
 // GP29 / ADC3 is wired on the Pico 2 board itself to VSYS/3 (the Pico's own supply).

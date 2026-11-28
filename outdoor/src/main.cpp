@@ -14,6 +14,7 @@
 #include "hardware/watchdog.h"
 #include "pico/rand.h"
 #include "pico/stdlib.h"
+#include "wx/as5600.h"
 #include "wx/bme280.h"
 #include "wx/dxlr22.h"
 #include "wx/health.h"
@@ -84,6 +85,8 @@ uint16_t adc_mv(uint16_t raw, float divider) {
 
 wxp::PicoI2cBus g_i2c(i2c0, board::kI2cSda, board::kI2cScl, board::kI2cHz);
 wx::Bme280 g_bme(g_i2c, board::kBme280Addr, kSensorIntervalMs);
+wxp::PicoI2cBus g_vane_i2c(i2c1, board::kVaneI2cSda, board::kVaneI2cScl, board::kVaneI2cHz);
+wx::As5600 g_vane(g_vane_i2c, board::kAs5600Addr);
 wxp::PicoRadioPort g_radio_port({board::kLoraUart, board::kLoraBaud, board::kLoraTx, board::kLoraRx,
                                  board::kLoraM0, board::kLoraM1, board::kLoraAux, board::kLoraPowerEn});
 wx::Dxlr22Radio g_radio(g_radio_port, wx::Dxlr22Config{});
@@ -115,12 +118,12 @@ int main() {
 
   pulses_init();
   adc_init();
-  adc_gpio_init(board::kWindVanePin);
   adc_gpio_init(board::kBatteryPin);
   adc_gpio_init(board::kSolarPin);
   adc_gpio_init(board::kVsysPin);
 
   g_i2c.init();
+  g_vane_i2c.init();
   g_radio_port.init();
   uint32_t now = to_ms_since_boot(get_absolute_time());
   g_radio.start(now);
@@ -138,7 +141,7 @@ int main() {
   uint32_t led_off_at = 0;
   bool led_on = false;
   uint16_t seq = 0;
-  uint16_t vane_rail_seconds = 0, vane_seconds = 0;
+  uint16_t vane_good_seconds = 0;
 
   for (;;) {
     const uint32_t loop_start = to_ms_since_boot(get_absolute_time());
@@ -154,10 +157,9 @@ int main() {
       const uint32_t count = g_wind_pulses;
       const uint32_t pulses = count - last_wind_count;
       last_wind_count = count;
-      const uint16_t raw = adc_avg(board::kWindVanePin - 26, 8);
-      ++vane_seconds;
-      if (raw < 8 || raw > 4087) ++vane_rail_seconds;  // stuck at a rail = disconnected
-      g_wind.add_second(static_cast<uint16_t>(pulses > 0xFFFF ? 0xFFFF : pulses), wx::as5600_adc_to_deg(raw));
+      const float vane_deg = g_vane.sample();  // -1: no answer / no magnet / too weak
+      if (vane_deg >= 0.0f) ++vane_good_seconds;
+      g_wind.add_second(static_cast<uint16_t>(pulses > 0xFFFF ? 0xFFFF : pulses), vane_deg);
       ++tick_progress;
     }
 
@@ -191,8 +193,8 @@ int main() {
       r.gust_pulses_3s = w.gust_pulses_3s;
       if (w.interval_ms > 0) r.valid |= wx::kValidWind;
       r.wind_dir_raw_deg = w.dir_deg;
-      if (w.dir_deg != wx::kNoWindDir && vane_rail_seconds < vane_seconds) r.valid |= wx::kValidWindDir;
-      vane_rail_seconds = vane_seconds = 0;
+      if (w.dir_deg != wx::kNoWindDir && vane_good_seconds > 0) r.valid |= wx::kValidWindDir;
+      vane_good_seconds = 0;
 
       r.rain_tips = g_rain_tips;
 
@@ -216,10 +218,16 @@ int main() {
       uint8_t buf[wx::kPacketSize];
       if (wx::encode(r, buf, sizeof(buf)) == wx::kPacketSize) {
         const bool sent = g_radio.send(buf, sizeof(buf), now);
-        std::printf("seq=%u tips=%lu wind=%u gust=%u dir=%u t=%d h=%u p=%lu %s\n", r.seq,
+        std::printf("seq=%u tips=%lu wind=%u gust=%u dir=%u%s vane=%s t=%d h=%u p=%lu %s\n", r.seq,
                     static_cast<unsigned long>(r.rain_tips), r.wind_pulses, r.gust_pulses_3s,
-                    r.wind_dir_raw_deg, r.temp_c_x100, r.humidity_x100,
-                    static_cast<unsigned long>(r.pressure_pa), sent ? "sent" : "radio not ready");
+                    r.wind_dir_raw_deg, (r.valid & wx::kValidWindDir) ? "" : "(invalid)", g_vane.problem_text(),
+                    r.temp_c_x100, r.humidity_x100, static_cast<unsigned long>(r.pressure_pa),
+                    sent ? "sent" : "radio not ready");
+        if (g_vane.problem() == wx::As5600::Problem::kNoAnswer) {
+          std::printf("  as5600: errors=%lu recoveries=%lu sda=%s scl=%s\n",
+                      static_cast<unsigned long>(g_vane.errors()), static_cast<unsigned long>(g_vane.recoveries()),
+                      g_vane_i2c.sda_high() ? "high" : "LOW", g_vane_i2c.scl_high() ? "high" : "LOW");
+        }
         if (!sent) {
           char line[200];
           g_radio.describe(line, sizeof(line));

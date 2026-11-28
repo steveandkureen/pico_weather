@@ -97,7 +97,7 @@ Proposed parts list (✅ = confirmed, 🔶 = proposed, waiting for your OK):
 | Indoor board | Raspberry Pi Pico 2 W | — | ✅ |
 | Outdoor temp/humidity/pressure | **Qoroos BME280** (I2C 0x76/0x77). Forced mode (one reading, then sleep) to avoid self-heating; firmware checks chip ID 0x60 to catch fake BMP280 boards | SHT45 if humidity drifts later | ✅ |
 | Wind speed + rain pulses | **HiLetgo A3144 Hall switch** module, magnet on rotor / bucket. ⚠️ Rated 4.5–24 V: power it from 5 V with an open-collector pull-up to 3.3 V, or swap to TI DRV5032 (3.3 V) | DRV5032 / DRV5023 | ✅ (power TBD) |
-| Wind direction | **WWZMDiB AS5600** magnetic encoder, 3.3 V (I2C 0x36). Use its analog OUT on an ADC pin if the wire to the Pico is long | — | ✅ |
+| Wind direction | **WWZMDiB AS5600** magnetic encoder, 3.3 V, read over I2C (0x36) on its own bus: angle plus magnet status (missing / too far). Its analog OUT is not used | — | ✅ |
 | Anemometer / vane / rain gauge mechanics | DIY (Hall + magnet, AS5600 + magnet) | — | ⬜ describe |
 | LoRa radio (×2) | **DX-SMART DX-LR22-900T22D** (Semtech LLCC68, 915 MHz). Module runs its own firmware; the Pico configures it with AT commands over UART and watches AUX | — | ✅ |
 | LoRa power control | GPIO-switched MOSFET on the module's supply, so the Pico can power-cycle a stuck module | — | 🔶 |
@@ -138,7 +138,9 @@ In code: [`outdoor/src/board.h`](../outdoor/src/board.h) and [`base/src/board.h`
 | I2C SCL | GP5 (I2C0) | 7 | BME280 SCL | |
 | Anemometer | GP14 | 19 | Hall sensor OUT | 10k pull-up to 3V3 + 1 nF to GND at the Pico |
 | Rain gauge | GP15 | 20 | Hall sensor OUT | 10k pull-up to 3V3 + 1 nF to GND; debounced in software |
-| Wind vane | GP26 (ADC0) | 31 | AS5600 OUT | analog 0–3.3 V = 0–360°; jumper AS5600 DIR to its GND pin (never leave DIR floating) |
+| Wind vane SDA | GP6 (I2C1) | 9 | AS5600 SDA | own bus at 50 kHz; the board's pull-ups are enough. Keep the vane wire under ~1 m |
+| Wind vane SCL | GP7 (I2C1) | 10 | AS5600 SCL | jumper AS5600 DIR to its GND pin (never leave DIR floating); OUT and GPO unconnected |
+| (free) | GP26 (ADC0) | 31 | — | was the AS5600 analog OUT; that signal never reached the pin on this build (2026-11-28), so the vane moved to I2C |
 | Battery voltage | GP27 (ADC1) | 32 | battery + via 100k/100k divider | ~18 µA drain; fine for solar |
 | Solar voltage | GP28 (ADC2) | 34 | panel + via 220k/47k divider | shows whether it's charging |
 | Pico supply | GP29 (ADC3) | internal | VSYS/3 on the Pico board | nothing to wire |
@@ -171,10 +173,10 @@ In code: [`outdoor/src/board.h`](../outdoor/src/board.h) and [`base/src/board.h`
   - **Remove R1 (or the LED) for solar:** a rain bucket can rest with its magnet next to the sensor, leaving the LED lit for days.
   - The A3144 still needs 4.5 V+. A 3.3 V-rated replacement must sample continuously (or at ≥1 kHz) for the anemometer. Low-power "duty-cycled" Hall sensors like some DRV5032 versions sample at only 5–20 Hz and would miss pulses in high wind. A **reed switch** is a zero-power option for the rain gauge, where tips are slow.
 - **External 10k pull-ups and a 1 nF capacitor** on the pulse inputs: the internal pull-ups are weak (~50k), and long sensor wires outdoors pick up noise that would read as false rain tips. 10k × 1 nF = 10 µs, far faster than the fastest anemometer pulse (~50 Hz at 100+ mph).
-- **The wind vane uses the analog output** so the vane wire can be long; I2C wouldn't tolerate it.
+- **The wind vane is read over I2C**, on its own bus (I2C1) so a vane-wire fault can't take the BME280 down with it. I2C dislikes long wires: keep the vane within about 1 m of the Pico, or go back to the analog OUT on GP26 for a long run.
 - **Load-switch parts:** an AO3401 P-MOSFET (driven by a 2N7002) or a TPS22918-class switch rated for 5.5 V, on the LoRa module's 5 V / VSYS supply. Pin 13 low = module off.
 - **Radio power (DX-LR22 technical manual):** VCC 3.3–5.5 V (5 V typical, needed for full output), 183 mA while transmitting, 3 mA listening. Its signal pins run from an internal 3.3 V, so they're safe on the Pico at any VCC.
-- The **ADC pins are all used outdoors** (vane, battery, solar, VSYS). Anything else analog would need an external ADC on the I2C bus.
+- **ADC pins outdoors:** battery, solar and VSYS are used; GP26 (ADC0) is free now that the vane is on I2C.
 
 ---
 
@@ -382,7 +384,7 @@ Open questions: should the setup network have a password (printed on a label) or
 - [ ] **Material:** PETG at minimum, ASA preferred for anything in full sun. PLA softens and warps outdoors in summer.
 - [ ] **Radiation shield** for the BME280: stacked louvered plates, white, open airflow, rain can't reach the sensor.
 - [ ] **Anemometer:** cup rotor on a sealed bearing, magnet passing the Hall sensor (1 or 2 pulses per turn). Needs a calibration factor (pulses/s → mph), checked against a handheld meter or a car on a calm day.
-- [ ] **Wind vane:** diametric magnet on the shaft end, about 1–2 mm above the AS5600 chip, centered. A "north" offset set in config at install time.
+- [ ] **Wind vane:** diametric magnet on the shaft end, about 1 mm above the AS5600 chip, centered (at ~3 mm the chip flags it too weak). A "north" offset set in config at install time.
 - [ ] **Rain gauge:** tipping bucket, magnet on the bucket passing the Hall sensor. Calibrate the rain per tip by pouring a measured volume slowly through the funnel; store it in config. A screen over the funnel keeps debris out.
 - [ ] **Electronics box:** sealed, with a Gore-style vent or a drip-loop vent hole to stop condensation, cable glands, the antenna mounted outside or through a sealed bulkhead.
 
